@@ -1,0 +1,259 @@
+
+#include <Wire.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+// ========================================
+// 1. CONFIGURACION DE HARDWARE (HARDWARE CONFIGURATION)
+// ========================================
+
+// Direcciones I2C comprobadas (I2C Directions)
+const byte DAC_ROJO = 0x62;
+const byte DAC_IR   = 0x60;
+
+// Entradas de medicion (Measuring entrances)
+const byte PIN_ROJO = A0;
+const byte PIN_IR   = A1;
+
+// Referencia aproximada de 5 V (Aproximated reference of 5 V)
+const float VREF = 5.0f;
+
+// Muestreo: 100 muestras por segundo (Samplin at 100 samples for second)
+const unsigned long INTERVALO_US = 10000UL;
+
+// ========================================
+// 2. PARAMETROS DE SIMULACION (Simulation parameters)
+// ========================================
+
+int HR = 75;
+int SpO2 = 95;
+
+// Amplitudes originales: SpO2 100 a 50 (Original amplitudes: SpO2 100 to 50)
+const float ampR[] = {
+  0.3,0.4,0.4,0.4,0.4,0.3,0.3,0.4,0.4,0.4,
+  0.4,0.4,0.4,0.4,0.4,0.4,0.4,0.4,0.5,0.4,
+  0.4,0.4,0.4,0.4,0.4,0.4,0.4,0.4,0.4,0.4,
+  0.4,0.4,0.4,0.4,0.4,0.4,0.4,0.4,0.4,0.4,
+  0.4,0.4,0.4,0.4,0.4,0.4,0.4,0.4,0.4,0.4,
+  0.4
+};
+
+const float ampIR[] = {
+  1.0,0.9,0.7,1.0,0.9,0.7,0.7,0.6,0.6,0.58,
+  0.57,0.54,0.52,0.5,0.5,0.48,0.47,0.46,
+  0.45,0.445,0.44,0.43,0.42,0.39,0.4,
+  0.39,0.38,0.38,0.37,0.35,0.36,0.35,
+  0.35,0.34,0.34,0.34,0.33,0.32,0.32,
+  0.31,0.3,0.3,0.3,0.29,0.29,0.28,
+  0.28,0.27,0.27,0.26,0.25
+};
+
+const float minR = 1.45f;
+const float minIR = 1.45f;
+
+// ========================================
+// 3. VARIABLES DE TIEMPO Y SERIAL (Time and serial parameters)
+// ========================================
+
+unsigned long ultimoTiempo = 0;
+unsigned long inicioOnda = 0;
+
+char comando[24];
+byte posicion = 0;
+
+// ========================================
+// 4. COMUNICACION CON MCP4725 (MCP4725 COMMUNICATION)
+// ========================================
+
+// Devuelve true si el DAC responde (Returns true if DAC responds)
+bool escribirDAC(byte direccion, uint16_t valor) {
+
+  if (valor > 4095) valor = 4095;
+
+  Wire.beginTransmission(direccion);
+
+  // Escritura al registro DAC (Writing to DAC registry)
+  Wire.write(0x40);
+  Wire.write((byte)(valor >> 4));
+  Wire.write((byte)((valor & 0x0F) << 4));
+
+  return Wire.endTransmission() == 0;
+}
+
+// Convertir voltaje a codigo de 12 bits (Convert voltage to  12 bit code)
+uint16_t voltajeADigital(float voltaje) {
+
+  if (voltaje < 0.0f) voltaje = 0.0f;
+  if (voltaje > VREF) voltaje = VREF;
+
+  return (uint16_t)(
+    voltaje * 4095.0f / VREF + 0.5f
+  );
+}
+
+// ========================================
+// 5. GENERACION DE ONDAS PPG (PPG wave generation)
+// ========================================
+
+void generarPPG(unsigned long ahora) {
+
+  // Posicion del arreglo (Arrangement position)
+  int indice = 100 - SpO2;
+
+  // Tiempo en segundos (Time in seconds)
+  float t = (ahora - inicioOnda) / 1000000.0f;
+
+  // Frecuencia cardiaca en Hz (Heart frecuency in Hz)
+  float f = HR / 60.0f;
+
+  // Funcion del Anexo A de la tesis (Anex A function from thesis)
+  // El desplazamiento 40 esta en radianes (40 placement in rads)
+  float alfa =
+      0.5f * sin(2.0f * PI * f * t)
+    + 0.22f * sin(4.0f * PI * f * t + 40.0f);
+
+  // Ondas roja e infrarroja (Red and infrarred waves)
+  float ondaRoja = minR + ampR[indice] * alfa;
+  float ondaIR = minIR + ampIR[indice] * alfa;
+
+  // Convertir y enviar a los DAC (Convert and send to DACs)
+  bool okRojo = escribirDAC(
+    DAC_ROJO, voltajeADigital(ondaRoja)
+  );
+
+  bool okIR = escribirDAC(
+    DAC_IR, voltajeADigital(ondaIR)
+  );
+
+  // Medir salidas reales mediante ADC (Read exit signals through ADC)
+  analogRead(PIN_ROJO);
+  int adcRojo = analogRead(PIN_ROJO);
+
+  analogRead(PIN_IR);
+  int adcIR = analogRead(PIN_IR);
+
+  float medidaRoja = adcRojo * VREF / 1023.0f;
+  float medidaIR = adcIR * VREF / 1023.0f;
+
+  // Formato compatible con Serial Plotter (Format compatible for serial plotter)
+  static unsigned long ultimaGrafica = 0;
+
+  if (millis() - ultimaGrafica >= 50) {
+    ultimaGrafica = millis();
+
+    Serial.print("Roja_medida:");
+    Serial.print(medidaRoja, 3);
+
+    Serial.print("\tIR_medida:");
+    Serial.println(medidaIR, 3);
+  }
+
+  // Evitar mensajes de error en cada muestra. (Avoid error messages on each sample)
+  // Si un DAC falla, las mediciones pueden (If a DAC fails, measurements can 
+  // quedar congeladas o resultar incorrectas. remain frozen or wrong)
+  (void)okRojo;
+  (void)okIR;
+}
+
+// ========================================
+// 6. CONFIGURAR HR Y SPO2 (HR and SPO2 configuration)
+// ========================================
+
+void procesarComando(char *texto) {
+
+  char *coma = strchr(texto, ',');
+
+  if (coma == NULL) {
+    return;
+  }
+
+  *coma = '\0';
+
+  char *textoHR = texto;
+  char *textoSpO2 = coma + 1;
+
+  int nuevoHR = HR;
+  int nuevaSpO2 = SpO2;
+
+  if (strcmp(textoHR, "x") != 0 &&
+      strcmp(textoHR, "X") != 0) {
+    nuevoHR = atoi(textoHR);
+  }
+
+  if (strcmp(textoSpO2, "x") != 0 &&
+      strcmp(textoSpO2, "X") != 0) {
+    nuevaSpO2 = atoi(textoSpO2);
+  }
+
+  // Validacion (Validation)
+  if (nuevoHR < 30 || nuevoHR > 200 ||
+      nuevaSpO2 < 50 || nuevaSpO2 > 100) {
+    return;
+  }
+
+  HR = nuevoHR;
+  SpO2 = nuevaSpO2;
+
+  // Reiniciar fase al cambiar parametros (Reset phase when changing parameters)
+  inicioOnda = micros();
+}
+
+// Leer comandos sin bloquear la generacion (Read commands without blocking generation)
+void leerSerial() {
+
+  while (Serial.available() > 0) {
+
+    char c = Serial.read();
+
+    if (c == '\n' || c == '\r') {
+
+      if (posicion > 0) {
+        comando[posicion] = '\0';
+        procesarComando(comando);
+        posicion = 0;
+      }
+
+    } else if (posicion < sizeof(comando) - 1) {
+      comando[posicion++] = c;
+    }
+  }
+}
+
+// ========================================
+// 7. SETUP
+// ========================================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  Wire.begin();
+  Wire.setClock(100000);
+
+  analogReference(DEFAULT);
+
+  pinMode(PIN_ROJO, INPUT);
+  pinMode(PIN_IR, INPUT);
+
+  inicioOnda = micros();
+  ultimoTiempo = inicioOnda;
+}
+
+// ========================================
+// 8. LOOP PRINCIPAL (Main loop)
+// ========================================
+
+void loop() {
+
+  leerSerial();
+
+  unsigned long ahora = micros();
+
+  if ((unsigned long)(ahora - ultimoTiempo)
+      >= INTERVALO_US) {
+
+    ultimoTiempo += INTERVALO_US;
+    generarPPG(ahora);
+  }
+}
