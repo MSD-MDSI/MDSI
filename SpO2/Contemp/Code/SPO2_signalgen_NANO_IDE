@@ -49,8 +49,8 @@ const float ampIR[] = {
   0.28,0.27,0.27,0.26,0.25
 };
 
-const float minR = 1.45f;
-const float minIR = 1.45f;
+const float minR = 2.50f;
+const float minIR = 2.50f;
 
 // ========================================
 // 3. VARIABLES DE TIEMPO Y SERIAL (Time and serial parameters)
